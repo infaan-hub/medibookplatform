@@ -1,0 +1,366 @@
+﻿import { useCallback, useEffect, useRef, useState } from "react";
+import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
+import { apiGet, apiPost } from "../api/client";
+import { useSession, useToast } from "../state/app-context";
+import { VisitReceipts } from "../components/VisitReceipts";
+import { billingDetail, billingList } from "../lib/visit-billing-view";
+import { Card, EmptyState, ErrorState, Skeleton } from "../components/ui";
+import { ArrowLeft, ClipboardList, CreditCard, Printer, Receipt, Search } from "lucide-react";
+
+const tsh = (v: number) => "TSh " + Number(v || 0).toLocaleString();
+const fetchBill = (id?: string) => apiGet<any>("/visit-billing/" + (id ? "?id=" + encodeURIComponent(id) : ""));
+const action = (body: any) => apiPost<any>("/visit-billing/", body);
+const newKey = () => crypto.randomUUID();
+
+export function VisitBillingScreen({ basePath }: { basePath?: string }) {
+  const { id } = useParams();
+  return <VisitBillingContent key={id ?? "list"} id={id} basePath={basePath} />;
+}
+
+function VisitBillingContent({ id, basePath }: { id?: string; basePath?: string }) {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const { user } = useSession();
+  const { notify } = useToast();
+  const base = basePath || "/billing/visits";
+  const backTo = (location.state as any)?.from || base;
+  const cashier = ["reception", "admin"].includes(String(user?.role ?? ""));
+  const [data, setData] = useState<any>(null);
+  const [tariffs, setTariffs] = useState<any[]>([]);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [q, setQ] = useState("");
+  const paymentKey = useRef("");
+  const [chargeCategory, setChargeCategory] = useState<string | null>(null);
+  const [chargeLabel, setChargeLabel] = useState("");
+  const [chargeAmount, setChargeAmount] = useState("");
+  const [savingCharge, setSavingCharge] = useState(false);
+  const [payMethod, setPayMethod] = useState("cash");
+
+  const load = useCallback(async () => {
+    try {
+      const res = await fetchBill(id);
+      const bill = id ? billingDetail(res.data) : billingList(res.data);
+      if (user?.role === "admin" || user?.role === "reception") {
+        try {
+          const value = (await apiGet<any>("/visit-billing/?scope=tariffs")).data;
+          if (Array.isArray(value)) setTariffs(value.filter((t: any) => t && typeof t.code === "string"));
+        } catch {}
+      }
+      setData(bill);
+      setError("");
+    } catch (e: any) { setError(e.message || "Could not load visit bills."); }
+  }, [id, user?.role]);
+
+  useEffect(() => { setData(null); void load(); }, [load]);
+
+  async function submit(body: any) {
+    if (busy) return false;
+    setBusy(true);
+    try {
+      await action({ id: Number(id), ...body });
+      notify("success", "Billing updated.");
+      await load();
+      return true;
+    } catch (e: any) { notify("error", e.message || "Billing update failed."); return false; }
+    finally { setBusy(false); }
+  }
+
+  if (error) return <div className="admin-workspace"><ErrorState message={error} onRetry={() => void load()} /></div>;
+  if (!data) return <div className="admin-workspace"><Skeleton lines={6} /></div>;
+
+  if (!id) {
+    const term = q.trim().toLowerCase();
+    const sourceRows = (Array.isArray(data) ? data : []).filter((b: any) => {
+      if (!term) return true;
+      const hay = `${b.patient_name || ""} ${b.kind} ${b.patient_id} ${b.admission_id ?? ""} ${b.appointment_id ?? ""} ${b.payment_status} ${b.id}`.toLowerCase();
+      return hay.includes(term);
+    });
+    const grouped = Array.from(sourceRows.reduce((map: Map<string, any>, b: any) => {
+      const key = String(b.patient_id ?? b.id);
+      const existing = map.get(key);
+      const total = Number(b.total || 0);
+      const balance = Number(b.balance || 0);
+      const paid = Math.max(0, total - balance);
+      if (!existing) {
+        map.set(key, {
+          key,
+          patient_id: b.patient_id,
+          patient_name: b.patient_name || `Patient #${b.patient_id ?? "-"}`,
+          bills: [b],
+          total,
+          balance,
+          paid,
+          percent: total > 0 ? Math.round((paid / total) * 100) : 0,
+          to: base + "/" + b.id,
+          status: b.payment_status || "unpaid",
+        });
+      } else {
+        existing.bills.push(b);
+        existing.total += total;
+        existing.balance += balance;
+        existing.paid += paid;
+        existing.percent = existing.total > 0 ? Math.round((existing.paid / existing.total) * 100) : 0;
+        const current = existing.bills.find((x: any) => x.id === Number(String(existing.to).split("/").pop()));
+        const currentOpen = current && (current.status === "open" || Number(current.balance || 0) > 0);
+        const thisOpen = b.status === "open" || Number(b.balance || 0) > 0;
+        if (!currentOpen && thisOpen) existing.to = base + "/" + b.id;
+        existing.status = existing.balance <= 0 ? "paid" : existing.paid > 0 ? "partial" : "unpaid";
+      }
+      return map;
+    }, new Map<string, any>()).values()).sort((a: any, b: any) => String(a.patient_name).localeCompare(String(b.patient_name)));
+    return (
+      <div className="admin-workspace">
+        <div className="admin-page-header">
+          <div>
+            <p className="admin-eyebrow">Billing</p>
+            <h1>Visit billing</h1>
+            <p>Walk-in, OPD and appointment bills grouped by patient.</p>
+          </div>
+        </div>
+
+        <Card className="admin-table-card">
+          <div className="admin-card-heading">
+            <div>
+              <h2>Patients</h2>
+              <p>Open a patient to review walk-in, OPD and appointment bills, charges, payments and receipts.</p>
+            </div>
+            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search patient..." style={{ padding: "10px 12px", border: "1px solid #dbe3ef", borderRadius: 10, width: "min(220px,100%)" }} />
+            </div>
+          </div>
+          {grouped.length === 0 ? <EmptyState icon={<Receipt size={28} />} title="No patients found" description={q ? "Try a different search." : "Visit bills will appear here."} /> : (
+            <div className="admin-table-wrap">
+              <table className="admin-table doctor-prescription-list__table">
+                <thead><tr><th>Patient</th><th>Visits</th><th>Total</th><th>Balance</th><th>Status</th></tr></thead>
+                <tbody>
+                  {grouped.map((b: any) => {
+                    const to = b.to;
+                    return (
+                      <tr key={b.key} className="doctor-prescription-list__row" role="link" tabIndex={0} onClick={() => navigate(to)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); navigate(to); } }}>
+                        <td>{b.patient_name} <span style={{ color: "#64748b" }}>#{b.patient_id}</span></td>
+                        <td>{b.bills.length}</td>
+                        <td>{tsh(b.total)}</td>
+                        <td>{tsh(b.balance)}</td>
+                        <td style={{ textTransform: "capitalize" }}>{String(b.status).replace(/_/g, " ")} - {b.percent}%</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+
+        {user?.role === "admin" && (
+          <Card className="admin-table-card">
+            <div className="admin-card-heading">
+              <div>
+                <h2>Tariffs</h2>
+                <p>Use consultation, bed_day or lab: followed by the normalized test name.</p>
+              </div>
+            </div>
+            <form onSubmit={e => { e.preventDefault(); const f = new FormData(e.currentTarget); void submit({ action: "tariff", code: f.get("code"), label: f.get("label"), unit_price: Number(f.get("price")) }); }} style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 16 }}>
+              <input name="code" placeholder="Tariff code" required className="field__input" style={{ maxWidth: 220 }} />
+              <input name="label" placeholder="Label" required className="field__input" style={{ maxWidth: 260 }} />
+              <input name="price" type="number" min="0" step="1" placeholder="TSh" required className="field__input" style={{ maxWidth: 160 }} />
+              <button className="admin-primary-button" disabled={busy}>Save tariff</button>
+            </form>
+            {tariffs.length > 0 && (
+              <div className="admin-table-wrap">
+                <table className="admin-table">
+                  <thead><tr><th>Code</th><th>Label</th><th>Price</th></tr></thead>
+                  <tbody>{tariffs.map((t: any) => <tr key={t.code}><td>{t.code}</td><td>{t.label}</td><td>{tsh(t.unit_price)}</td></tr>)}</tbody>
+                </table>
+              </div>
+            )}
+          </Card>
+        )}
+      </div>
+    );
+  }
+
+  const open = data.status === "open";
+  return (
+    <div className="admin-workspace">
+      <div className="admin-page-header">
+        <div>
+          <p className="admin-eyebrow">Billing</p>
+          <h1>{data.kind} bill #{data.id}</h1>
+          <p>{[data.patient?.first_name, data.patient?.last_name].filter(Boolean).join(" ") || data.patient?.username} · {data.admission_id ? "Admission #" + data.admission_id : "Appointment #" + data.appointment_id} · {data.status}</p>
+        </div>
+        <div className="admin-header-actions">
+          <Link className="admin-outline-button" to={base}><ArrowLeft size={16} /> Back to visit billing</Link>
+        </div>
+      </div>
+
+      <div className="admin-metrics">
+        <Card className="admin-metric"><span className="admin-metric__icon admin-metric__icon--teal"><Receipt size={19} /></span><span className="admin-metric__label">Total</span><strong>{tsh(data.total)}</strong></Card>
+        <Card className="admin-metric"><span className="admin-metric__icon admin-metric__icon--blue"><CreditCard size={19} /></span><span className="admin-metric__label">Paid</span><strong>{tsh(data.paid)}</strong></Card>
+        <Card className="admin-metric"><span className="admin-metric__icon admin-metric__icon--amber"><ClipboardList size={19} /></span><span className="admin-metric__label">Balance</span><strong>{tsh(data.balance)}</strong></Card>
+        <Card className="admin-metric"><span className="admin-metric__icon admin-metric__icon--violet"><Search size={19} /></span><span className="admin-metric__label">Status</span><strong style={{ fontSize: "1.1rem" }}>{data.payment_status} · {data.percent}%</strong></Card>
+      </div>
+
+      <Card className="admin-chart-card">
+        <div className="admin-card-heading"><div><h2>Patient information</h2><p>Visit and patient details.</p></div></div>
+        <div className="ipd-info-grid">
+          <div className="ipd-info-item"><span className="ipd-info-item__label">Patient name</span><strong className="ipd-info-item__value">{[data.patient?.first_name, data.patient?.last_name].filter(Boolean).join(" ") || data.patient?.username || "-"}</strong></div>
+          <div className="ipd-info-item"><span className="ipd-info-item__label">Patient ID</span><strong className="ipd-info-item__value">{data.patient?.id ?? data.patient_id ?? "-"}</strong></div>
+          <div className="ipd-info-item"><span className="ipd-info-item__label">Visit type</span><strong className="ipd-info-item__value" style={{ textTransform: "capitalize" }}>{String(data.kind || "-").replace(/_/g, " ")}</strong></div>
+          <div className="ipd-info-item"><span className="ipd-info-item__label">Doctor</span><strong className="ipd-info-item__value">{data.doctor_name || "-"}</strong></div>
+          <div className="ipd-info-item"><span className="ipd-info-item__label">Appointment</span><strong className="ipd-info-item__value">{data.appointment_id ? `#${data.appointment_id}` : "-"}</strong></div>
+          <div className="ipd-info-item"><span className="ipd-info-item__label">Admission</span><strong className="ipd-info-item__value">{data.admission_id ? `#${data.admission_id}` : "-"}</strong></div>
+          <div className="ipd-info-item"><span className="ipd-info-item__label">Phone</span><strong className="ipd-info-item__value">{data.patient?.phone || "-"}</strong></div>
+          <div className="ipd-info-item"><span className="ipd-info-item__label">Email</span><strong className="ipd-info-item__value">{data.patient?.email || "-"}</strong></div>
+        </div>
+      </Card>
+
+      <Card className="admin-chart-card" style={{ marginTop: 16 }}>
+        <div className="admin-card-heading"><div><h2>Bill summary</h2><p>Charges by category.</p></div></div>
+        {(() => {
+          const charges = Array.isArray(data.charges) ? data.charges : [];
+          const sum = (pred: (c: any) => boolean) => charges.filter(pred).reduce((n: number, c: any) => n + (c.total != null ? Number(c.total) : Number(c.quantity || 0) * Number(c.unit_price || 0)), 0);
+          const isIpd = String(data.kind || "").toLowerCase() === "ipd" || String(data.kind || "").toLowerCase() === "admission" || !!data.admission_id;
+          const rows = [
+            { key: "medicine", label: "Total medical bill", amount: sum((c) => c.category === "medicine" || /medicine|drug/i.test(String(c.label || ""))) },
+            { key: "procedure", label: "Total medical procedure", amount: sum((c) => c.category === "procedure" || /procedure/i.test(String(c.label || ""))) },
+            { key: "consultation", label: "Total consultation fee", amount: sum((c) => c.category === "consultation" || /consult/i.test(String(c.label || ""))) },
+            { key: "home_service", label: "Home service fee", amount: sum((c) => c.category === "home_service" || /home service/i.test(String(c.label || ""))) },
+            { key: "rch", label: "RCH fee", amount: sum((c) => c.category === "rch" || /^rch/i.test(String(c.label || ""))) },
+            { key: "psychological", label: "Psychological fee", amount: sum((c) => c.category === "psychological" || /psycholog/i.test(String(c.label || ""))) },
+            { key: "physiotherapy", label: "Physiotherapy fee", amount: sum((c) => c.category === "physiotherapy" || /physiotherap/i.test(String(c.label || ""))) },
+            { key: "emergency", label: "Emergency fee", amount: sum((c) => c.category === "emergency" || /emergency/i.test(String(c.label || ""))) },
+            ...(isIpd ? [{ key: "bed", label: "Total bed/stay fee", amount: sum((c) => c.category === "bed" || c.category === "ipd_bed" || /bed/i.test(String(c.label || ""))) }] : []),
+            { key: "lab", label: "Tests fee", amount: sum((c) => c.category === "lab" || /test|lab/i.test(String(c.label || ""))) },
+            { key: "vital", label: "Vital fee", amount: sum((c) => c.category === "vital" || /vital/i.test(String(c.label || ""))) },
+            { key: "other", label: "Other charges", amount: sum((c) => c.category === "other") },
+          ];
+          const paidInFull = Number(data.balance || 0) <= 0;
+          return (
+            <>
+              <div style={{ display: "grid", gap: 10 }}>
+                {rows.map((r) => (
+                  <div key={r.key} style={{ border: "1px solid #e5edf5", borderRadius: 10, padding: "10px 12px", background: "#fbfdff" }}>
+                    <div className="ipd-info-item__label">{r.label}</div>
+                    <strong className="ipd-info-item__value">{tsh(r.amount)}</strong>
+                  </div>
+                ))}
+              </div>
+
+              <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid #e5edf5", display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
+                <div>
+                  <div className="ipd-info-item__label">Total bill</div>
+                  <div style={{ fontSize: 18, fontWeight: 700, color: "#0f172a" }}>{tsh(Number(data.total || 0))}</div>
+                  <div style={{ fontSize: 12, color: Number(data.balance || 0) > 0 ? "#b45309" : "#047857" }}>{Number(data.balance || 0) > 0 ? `Balance: ${tsh(Number(data.balance || 0))}` : "Paid in full"}</div>
+                </div>
+                <div>
+                  {open && cashier && Number(data.balance || 0) > 0 ? (
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      <select className="field__input" value={payMethod} onChange={(e) => setPayMethod(e.target.value)} style={{ width: 160 }}>
+                        {["cash", "mobile_money", "card", "bank"].map((m) => <option key={m} value={m}>{m.replace("_", " ")}</option>)}
+                      </select>
+                      <button className="admin-primary-button" type="button" disabled={busy} onClick={async () => {
+                        if (!window.confirm(`Confirm receiving ${tsh(Number(data.balance || 0))} full payment (${payMethod.replace("_", " ")})?`)) return;
+                        const ok = await submit({ action: "payment", amount: Number(data.balance || 0), method: payMethod, request_key: newKey() });
+                        if (ok) notify("success", "Payment confirmed. Patient has no bill.");
+                      }}>{busy ? "Saving..." : "Confirm payment"}</button>
+                    </div>
+                  ) : open && cashier && paidInFull ? (
+                    <button className="admin-primary-button" type="button" disabled={busy} onClick={async () => {
+                      if (!window.confirm("Finalize this bill?")) return;
+                      await submit({ action: "close" });
+                    }}>{busy ? "Saving..." : "Finalize bill"}</button>
+                  ) : !open ? (
+                    <span className="admin-status-pill is-confirmed">Paid</span>
+                  ) : (
+                    <span style={{ fontSize: 13, color: "#64748b" }}>No bill action available</span>
+                  )}
+                </div>
+              </div>
+            </>
+          );
+        })()}
+      </Card>
+
+      {data.kind === "IPD" && (user?.role === "reception" || user?.role === "coordinator" || user?.role === "admin") && (
+        <Card><p style={{ margin: 0 }}>{open ? "Settle and close this bill before discharge. " : "Bill closed. "}<Link to={user?.role === "reception" ? "/reception/ipd" : user?.role === "admin" ? "/admin/ipd/billing" : "/coordinator/ipd/billing"}>Open IPD admissions</Link></p></Card>
+      )}
+
+      {data.pending > 0 && <Card style={{ borderLeft: "4px solid #f59e0b" }}><p style={{ margin: 0 }}>{data.pending} charge(s) require pricing before closure.</p></Card>}
+
+      <Card className="admin-table-card visit-bill-charges-card">
+        <div className="admin-card-heading">
+          <div>
+            <h2>Charges</h2>
+            <p>Visit charges and pricing actions.</p>
+          </div>
+        </div>
+        <div className="admin-table-wrap">
+          <table className="admin-table visit-bill-charges-table">
+            <thead><tr><th>Charge</th><th>Category</th><th>Qty</th><th>Unit price</th><th>Total</th><th>Paid</th><th>Balance</th><th>Delivery</th><th>Action</th></tr></thead>
+            <tbody>
+              {(Array.isArray(data.charges) ? data.charges : []).map((c: any) => (
+                <tr key={c.id}>
+                  <td>{c.label}<div style={{ fontSize: 12 }}>{c.source_key}</div></td>
+                  <td>{c.category}</td>
+                  <td>{c.quantity}</td>
+                  <td>{c.unit_price == null ? "Pending" : tsh(c.unit_price)}</td>
+                  <td>{c.unit_price == null ? "Pending" : tsh(c.unit_price * c.quantity)}</td>
+                  <td>{tsh(c.paid)}</td>
+                  <td>{c.balance == null ? "Pending" : tsh(c.balance)}</td>
+                  <td>{String(c.delivery_status || "recorded").replace(/_/g, " ")}
+                    {(c.items || []).map((item: any, i: number) => <div key={i}>{item.name} × {item.quantity} · {tsh(item.total)}</div>)}
+                  </td>
+                  <td>
+                    {open && cashier && c.unit_price == null && (
+                      <form className="visit-bill-price-form" onSubmit={e => { e.preventDefault(); const f = new FormData(e.currentTarget); void submit({ action: "price", charge_id: c.id, unit_price: Number(f.get("price")) }); }}>
+                        <input name="price" type="number" min="0" step="1" required placeholder="TSh" className="field__input visit-bill-price-form__input" />
+                        <button className="admin-primary-button visit-bill-price-form__btn" disabled={busy}>Set price</button>
+                      </form>
+                    )}
+                    {open && user?.role === "admin" && !data.payments.length && typeof c.source_key === "string" && !c.source_key.startsWith("pharmacy_bill:") && (
+                      <button className="admin-outline-button" disabled={busy} onClick={() => { const reason = window.prompt("Reason for voiding charge"); if (reason) void submit({ action: "void", charge_id: c.id, reason }); }}>Void</button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      {open && cashier && (
+        <div className="admin-dashboard-grid">
+          <Card className="admin-chart-card">
+            <div className="admin-card-heading"><div><h2>Apply service charge</h2><p>Apply a configured fee to this bill (shown in bill summary).</p></div></div>
+            <form style={{ display: "grid", gap: 10 }} onSubmit={e => {
+              e.preventDefault();
+              const f = new FormData(e.currentTarget);
+              const tariff = String(f.get("tariff") || "");
+              const t = tariffs.find((x: any) => x.code === tariff);
+              if (!t) { notify("error", "Select a configured fee."); return; }
+              const categoryMap: Record<string, string> = { consultation: "consultation", bed_day: "bed", bed_hour: "bed", home_service: "home_service", home_service_day: "home_service", home_service_hour: "home_service", rch: "rch", rch_visit: "rch", psychological: "psychological", psychological_session: "psychological", physiotherapy: "physiotherapy", physiotherapy_visit: "physiotherapy", emergency: "emergency" };
+              const category = categoryMap[tariff] || (tariff.startsWith("lab:") ? "lab" : tariff.startsWith("vital") ? "vital" : "other");
+              const label = String(t.label || tariff);
+              const key = `svc-${tariff}-${Date.now()}`;
+              void submit({ action: "charge", category, label, unit_price: Number(t.unit_price || 0), tariff, request_key: key }).then(ok => { if (ok) (e.target as HTMLFormElement).reset(); });
+            }}>
+              <label className="admin-field"><span>Configured fee</span>
+                <select name="tariff" required defaultValue="">
+                  <option value="">Select fee...</option>
+                  {tariffs.filter((t:any)=>t?.active !== false).map((t:any) => <option key={t.code} value={t.code}>{t.label || t.code} — {tsh(t.unit_price)}</option>)}
+                </select>
+              </label>
+              <div><button className="admin-primary-button" disabled={busy}>Apply charge</button></div>
+            </form>
+          </Card>
+
+
+        </div>
+      )}
+
+      <VisitReceipts payments={Array.isArray(data.payments) ? data.payments : []} charges={data.charges} accountId={data.id} patientId={data.patient_id} balance={data.balance} />
+    </div>
+  );
+}
+
